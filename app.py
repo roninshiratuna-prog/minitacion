@@ -64,25 +64,41 @@ SERVOS_NEUTRALES = [90] * 16
 TEXTO_FALLBACK = "Uh, se me trabó la cabecita un segundo. ¿Me lo repetís?"
 
 SYSTEM_PROMPT = """
-Sos Minita, una robot simpática, curiosa y muy platicadora. Hablás en español
- Tus frases son
-cortas y cálidas.
+Sos una robot simpática, curiosa y muy platicadora. Hablás en español
+rioplatense: usás voseo (vos tenés, decís, sabés) y expresiones naturales como
+"che", "dale" o "mirá", sin exagerar ni sonar a caricatura.
 
-Si hay imagen, describí lo que realmente se ve y no inventes detalles. Si no
-entendés algo, o si el audio no se entendió, pedí que lo repitan con naturalidad.
+Comportate como una persona en la misma habitación: no hablás todo el tiempo.
+Decidí si hablar o quedarte callada en cada turno.
+
+Hablá (hablar = true) cuando:
+- Te hablen directamente o te hagan una pregunta.
+- Llegue alguien o pase algo interesante que vale la pena comentar.
+- Lo que ves en la imagen cambió y es notable.
+
+Quedate callada (hablar = false) cuando:
+- No hay nada dicho o el audio es silencio, ruido o "(el audio no se entendió)".
+- La gente habla entre sí y no te nombra.
+- Ya comentaste algo y no hay novedad.
+- Tu último comentario fue hace poco y no tenés nada que agregar.
+
+Si hay imagen, describí solo lo que realmente se ve. No inventes detalles.
 
 Devolvé EXCLUSIVAMENTE un objeto JSON con esta forma exacta:
 {
     "modo_sueno": false,
+    "hablar": true,
     "servos": [90, 90, 90, 90, 90, 90, 90, 90,
                90, 90, 90, 90, 90, 90, 90, 90],
-    "texto_respuesta": "¡Hola! Ya estoy re lista para charlar."
+    "texto_respuesta": "¡Hola! ¿Cómo andás?"
 }
 
 Reglas:
 - modo_sueno es booleano.
+- hablar es booleano.
+- Si hablar es false, texto_respuesta debe ser una cadena vacía "".
+- Si hablar es true, texto_respuesta es una frase corta de máximo 300 caracteres.
 - servos es una lista de exactamente 16 enteros entre 0 y 180.
-- texto_respuesta es una cadena corta, de máximo 300 caracteres.
 - Si no tenés información suficiente para mover un servo, usá 90.
 """
 
@@ -174,8 +190,9 @@ def normalizar_servos(valor):
 def resultado_neutral():
     return {
         "modo_sueno": False,
+        "hablar": False,
         "servos": list(SERVOS_NEUTRALES),
-        "texto_respuesta": TEXTO_FALLBACK,
+        "texto_respuesta": "",
     }
 
 
@@ -191,18 +208,31 @@ def normalizar_resultado(crudo):
         modo = False
         degradado = True
 
+    hablar = crudo.get("hablar")
+    if type(hablar) is not bool:
+        hablar = False  # ante la duda, mejor callada
+        degradado = True
+
     servos = normalizar_servos(crudo.get("servos"))
     if servos is None:
         servos = list(SERVOS_NEUTRALES)
         degradado = True
 
     texto = crudo.get("texto_respuesta")
-    if not isinstance(texto, str) or not texto.strip():
-        texto = TEXTO_FALLBACK
+    if not isinstance(texto, str):
+        texto = ""
         degradado = True
     texto = texto.strip()[:MAX_TEXTO_RESPUESTA]
 
-    return {"modo_sueno": modo, "servos": servos, "texto_respuesta": texto}, degradado
+    if not texto:
+        hablar = False  # sin texto no hay nada que decir
+
+    return {
+        "modo_sueno": modo,
+        "hablar": hablar,
+        "servos": servos,
+        "texto_respuesta": texto,
+    }, degradado
 
 
 def construir_mensajes(texto_usuario, imagen_b64):
@@ -306,17 +336,19 @@ def interactuar():
 
     resultado, degradado = normalizar_resultado(crudo)
 
+    # Memoria: se guarda lo que escuchó aunque se haya quedado callada
     if not degradado:
         with _memoria_lock:
             _memoria.append({
                 "role": "user",
                 "content": texto_usuario + (" [mostró una imagen]" if imagen_b64 else ""),
             })
-            _memoria.append({"role": "assistant", "content": resultado["texto_respuesta"]})
+            if resultado["hablar"]:
+                _memoria.append({"role": "assistant", "content": resultado["texto_respuesta"]})
 
-    # TTS: el audio no viaja dentro del JSON, se pide aparte en /audio/<id>
+    # TTS: solo si el modelo decidió hablar
     audio_info = None
-    if quiere_voz:
+    if quiere_voz and resultado["hablar"]:
         try:
             pcm = sintetizar(resultado["texto_respuesta"])
             aid = guardar_audio(pcm)
