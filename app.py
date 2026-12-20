@@ -54,16 +54,22 @@ MAX_TEXTO_USUARIO = 2000
 MAX_TEXTO_RESPUESTA = 300
 MAX_IMAGEN_B64 = 1_400_000
 MAX_AUDIO_B64 = 1_000_000  # ~23 s de PCM 16 kHz
-MEMORIA_TURNOS = 4
+
+# Memoria reciente (en RAM) y memoria a largo plazo (archivo JSON)
+TURNOS_RECIENTES = 4              # intercambios que se envían completos al modelo
+MENSAJES_PARA_RESUMEN = 10        # cada 10 mensajes nuevos se actualiza el resumen
+MAX_RESUMEN = 800                 # caracteres del resumen
+MAX_HECHOS = 25                   # cantidad máxima de hechos guardados
+MEMORIA_ARCHIVO = os.environ.get("MEMORIA_ARCHIVO", "memoria_minita.json")
 
 # Cache de audios TTS en memoria (plan gratuito de Render)
 AUDIO_TTL = 120
 AUDIO_MAX_ENTRADAS = 3
 
 SERVOS_NEUTRALES = [90] * 16
-TEXTO_FALLBACK = "Uh, se me trabó la cabecita un segundo. ¿Me lo repetís?"
+TEXTO_FALLBACK = "Uh, se me trabó la cabezaa un segundo. ¿Me lo repetís?"
 
-SYSTEM_PROMPT = """
+SYSTEM_PROMPT_BASE = """
 Sos una robot simpática, curiosa y muy platicadora. Hablás en español
 rioplatense: usás voseo (vos tenés, decís, sabés) y expresiones naturales como
 "che", "dale" o "mirá", sin exagerar ni sonar a caricatura.
@@ -102,8 +108,13 @@ Reglas:
 - Si no tenés información suficiente para mover un servo, usá 90.
 """
 
-_memoria = deque(maxlen=MEMORIA_TURNOS * 2)
+# Estado de memoria
+_turnos = deque(maxlen=TURNOS_RECIENTES * 2)  # mensajes recientes, en RAM
+_pendientes = []                               # mensajes aún no resumidos
+_resumen = ""                                  # memoria a largo plazo
+_hechos = []                                   # datos concretos recordados
 _memoria_lock = threading.Lock()
+_archivo_lock = threading.Lock()
 
 _audios = {}  # id -> (momento de creación, bytes PCM)
 _audios_lock = threading.Lock()
@@ -167,6 +178,116 @@ def obtener_audio(aid):
     with _audios_lock:
         entrada = _audios.get(aid)
         return entrada[1] if entrada else None
+
+
+# ---------- Memoria a largo plazo (archivo JSON) ----------
+
+def cargar_memoria():
+    global _resumen, _hechos
+    if not os.path.exists(MEMORIA_ARCHIVO):
+        return
+    try:
+        with open(MEMORIA_ARCHIVO, "r", encoding="utf-8") as f:
+            datos = json.load(f)
+    except (OSError, ValueError):
+        app.logger.exception("No se pudo leer el archivo de memoria; se empieza vacía")
+        return
+
+    resumen = datos.get("resumen")
+    hechos = datos.get("hechos")
+    with _memoria_lock:
+        if isinstance(resumen, str):
+            _resumen = resumen[:MAX_RESUMEN]
+        if isinstance(hechos, list):
+            _hechos = [h[:200] for h in hechos if isinstance(h, str)][:MAX_HECHOS]
+    app.logger.info("Memoria cargada: %d hechos", len(_hechos))
+
+
+def guardar_memoria(resumen, hechos):
+    with _archivo_lock:
+        tmp = MEMORIA_ARCHIVO + ".tmp"
+        datos = {
+            "resumen": resumen,
+            "hechos": hechos,
+            "actualizado": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, MEMORIA_ARCHIVO)  # reemplazo atómico
+
+
+def actualizar_resumen(pendientes):
+    """Corre en un hilo aparte para no retrasar la respuesta al ESP32."""
+    global _resumen, _hechos
+
+    with _memoria_lock:
+        resumen_actual = _resumen
+        hechos_actuales = list(_hechos)
+
+    conversacion = "\n".join(f"{m['role']}: {m['content']}" for m in pendientes)
+
+    instrucciones = (
+        "Sos el módulo de memoria de Minita. Actualizá el resumen y la lista de "
+        "hechos con la conversación nueva. Devolvé EXCLUSIVAMENTE un objeto JSON "
+        'con la forma {"resumen": "...", "hechos": ["...", "..."]}. '
+        f"Reglas: el resumen tiene máximo {MAX_RESUMEN} caracteres; hay máximo "
+        f"{MAX_HECHOS} hechos, cada uno breve y concreto (nombres, gustos, rutinas, "
+        "temas pendientes, fechas importantes). Quitá los hechos que ya no sean "
+        "ciertos. No guardes transcripciones textuales, ruido ni detalles "
+        "innecesarios de personas o de lo que se ve en la imagen. Si no hay nada "
+        "útil nuevo, conservá el resumen anterior."
+    )
+    entrada = (
+        f"Resumen actual: {resumen_actual or '(vacío)'}\n"
+        f"Hechos actuales: {json.dumps(hechos_actuales, ensure_ascii=False)}\n"
+        f"Conversación nueva:\n{conversacion}"
+    )
+
+    try:
+        respuesta = client.chat.completions.create(
+            model=MODELO_CHAT,
+            messages=[
+                {"role": "system", "content": instrucciones},
+                {"role": "user", "content": entrada},
+            ],
+            response_format={"type": "json_object"},
+            max_completion_tokens=500,
+            temperature=0.2,
+        )
+        datos = json.loads(respuesta.choices[0].message.content or "{}")
+    except Exception:
+        app.logger.exception("Falló la actualización del resumen")
+        return
+
+    resumen = datos.get("resumen")
+    hechos = datos.get("hechos")
+    if not isinstance(resumen, str):
+        resumen = resumen_actual
+    if not isinstance(hechos, list):
+        hechos = hechos_actuales
+    resumen = resumen.strip()[:MAX_RESUMEN]
+    hechos = [h.strip()[:200] for h in hechos if isinstance(h, str) and h.strip()][:MAX_HECHOS]
+
+    with _memoria_lock:
+        _resumen = resumen
+        _hechos = hechos
+
+    try:
+        guardar_memoria(resumen, hechos)
+    except OSError:
+        app.logger.exception("No se pudo escribir el archivo de memoria")
+
+
+def borrar_memoria():
+    global _resumen, _hechos
+    with _memoria_lock:
+        _resumen = ""
+        _hechos = []
+        _turnos.clear()
+        _pendientes.clear()
+    with _archivo_lock:
+        if os.path.exists(MEMORIA_ARCHIVO):
+            os.remove(MEMORIA_ARCHIVO)
 
 
 # ---------- Normalización de la respuesta del modelo ----------
@@ -235,6 +356,24 @@ def normalizar_resultado(crudo):
     }, degradado
 
 
+def construir_system_prompt():
+    with _memoria_lock:
+        resumen = _resumen
+        hechos = list(_hechos)
+
+    if not resumen and not hechos:
+        return SYSTEM_PROMPT_BASE
+
+    partes = [SYSTEM_PROMPT_BASE, "\nLo que recordás de conversaciones anteriores:"]
+    if resumen:
+        partes.append(resumen)
+    if hechos:
+        partes.append("Hechos que recordás:")
+        partes.extend(f"- {h}" for h in hechos)
+    partes.append("Usá esta memoria con naturalidad, sin mencionar que es un archivo.")
+    return "\n".join(partes)
+
+
 def construir_mensajes(texto_usuario, imagen_b64):
     contenido = [{"type": "text", "text": texto_usuario}]
     if imagen_b64:
@@ -247,11 +386,11 @@ def construir_mensajes(texto_usuario, imagen_b64):
         })
 
     with _memoria_lock:
-        historial = list(_memoria)
+        recientes = list(_turnos)
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        *historial,
+        {"role": "system", "content": construir_system_prompt()},
+        *recientes,
         {"role": "user", "content": contenido},
     ]
 
@@ -336,15 +475,31 @@ def interactuar():
 
     resultado, degradado = normalizar_resultado(crudo)
 
-    # Memoria: se guarda lo que escuchó aunque se haya quedado callada
+    # Memoria: se guarda lo que escuchó aunque se haya quedado callada.
+    # Las imágenes y el audio no se guardan, solo el texto.
     if not degradado:
+        mensaje_usuario = {
+            "role": "user",
+            "content": texto_usuario + (" [mostró una imagen]" if imagen_b64 else ""),
+        }
+        nuevos = [mensaje_usuario]
+        if resultado["hablar"]:
+            nuevos.append({"role": "assistant", "content": resultado["texto_respuesta"]})
+
+        disparar_resumen = None
         with _memoria_lock:
-            _memoria.append({
-                "role": "user",
-                "content": texto_usuario + (" [mostró una imagen]" if imagen_b64 else ""),
-            })
-            if resultado["hablar"]:
-                _memoria.append({"role": "assistant", "content": resultado["texto_respuesta"]})
+            _turnos.extend(nuevos)
+            _pendientes.extend(nuevos)
+            if len(_pendientes) >= MENSAJES_PARA_RESUMEN:
+                disparar_resumen = list(_pendientes)
+                _pendientes.clear()
+
+        if disparar_resumen:
+            threading.Thread(
+                target=actualizar_resumen,
+                args=(disparar_resumen,),
+                daemon=True,
+            ).start()
 
     # TTS: solo si el modelo decidió hablar
     audio_info = None
@@ -385,6 +540,25 @@ def audio(aid):
         headers={"Content-Length": str(len(pcm))},
     )
 
+
+@app.route("/memoria", methods=["GET"])
+def ver_memoria():
+    if not autorizado(request.headers.get("Authorization", "")):
+        return jsonify({"error": "No autorizado"}), 401
+    with _memoria_lock:
+        return jsonify({"resumen": _resumen, "hechos": list(_hechos)}), 200
+
+
+@app.route("/memoria/borrar", methods=["POST"])
+def olvidar():
+    if not autorizado(request.headers.get("Authorization", "")):
+        return jsonify({"error": "No autorizado"}), 401
+    borrar_memoria()
+    return jsonify({"status": "ok", "mensaje": "Memoria borrada"}), 200
+
+
+# Se carga una sola vez al arrancar el servidor (usar un solo worker en gunicorn)
+cargar_memoria()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
