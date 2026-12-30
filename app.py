@@ -11,9 +11,8 @@ import uuid
 import wave
 from collections import deque
 
+import requests
 from flask import Flask, request, jsonify, Response
-from google.auth.transport.requests import AuthorizedSession
-from google.oauth2 import service_account
 from openai import OpenAI
 
 app = Flask(__name__)
@@ -33,16 +32,13 @@ MODELO_STT = "gpt-4o-mini-transcribe"
 MODELO_TTS = "gpt-4o-mini-tts"
 DETALLE_IMAGEN = "auto"
 
-# Voz: cambiar a "tonada" si la prueba de la API dio OK
+# Voz del TTS
 VOZ_TTS = "coral"
 
 INSTRUCCIONES_VOZ = (
-    "Hablá en español rioplatense con acento argentino, con voseo natural. "
-    "Usá un estilo de tonada: ritmo lento y melódico, con subidas y bajadas "
-    "suaves en la entonación, como si estuvieras recitando una copla con "
-    "cariño. Alargá levemente las vocales al final de las frases y hacé pausas "
-    "cortas entre ideas. Tono dulce, sencillo y campechano, sin sonar "
-    "a locutora ni a publicidad."
+    "Habla en español de México, con acento mexicano neutro. Usa un tono serio, "
+    "sereno y respetuoso, a ritmo pausado y con dicción clara. No cantes, no "
+    "alargues las vocales ni suenes a locutor o a publicidad."
 )
 
 # Audio de entrada (ESP32 -> servidor): PCM 16 kHz, 16 bits, mono, sin cabecera.
@@ -64,9 +60,9 @@ MAX_RESUMEN = 800                 # caracteres del resumen
 MAX_HECHOS = 25                   # cantidad máxima de hechos guardados
 MEMORIA_ARCHIVO = os.environ.get("MEMORIA_ARCHIVO", "memoria_robot.json")
 
-# Memoria en Google Drive. Si faltan estas variables, se usa el archivo local.
-DRIVE_FILE_ID = os.environ.get("GOOGLE_DRIVE_FILE_ID")            # ID del archivo .json en Drive
-DRIVE_CREDENCIALES = os.environ.get("GOOGLE_CREDENTIALS_JSON")    # JSON completo de la cuenta de servicio
+# Memoria en Google Drive mediante Apps Script. Si faltan, se usa el archivo local.
+SCRIPT_URL = os.environ.get("GOOGLE_SCRIPT_URL")      # URL de la app web (termina en /exec)
+SCRIPT_TOKEN = os.environ.get("GOOGLE_SCRIPT_TOKEN")  # la misma clave que pusiste en el script
 
 # Cache de audios TTS en memoria (plan gratuito de Render)
 AUDIO_TTL = 120
@@ -80,31 +76,31 @@ LIMITES_SERVOS = [
     (30, 150), (30, 120), (45, 135), (45, 135), (60, 120),   # 7-11: brazo izquierdo
     (90, 90), (90, 90), (90, 90), (90, 90),                  # 12-15: piernas (fijas)
 ]
-TEXTO_FALLBACK = "Uh, se me trabó la cabecita un segundo. ¿Me lo repetís?"
+TEXTO_FALLBACK = "Hubo un problema. ¿Puedes repetirlo?"
 
 SYSTEM_PROMPT_BASE = """
-Sos un robot humanoide simpático, curioso y muy platicador. No tenés nombre:
-no te inventes uno; si te lo preguntan, decí que todavía no tenés. Hablás en español
-rioplatense: usás voseo (vos tenés, decís, sabés) y expresiones naturales como
-"che", "dale" o "mirá", sin exagerar ni sonar a caricatura.
+Eres un robot humanoide. No tienes nombre: no inventes uno y, si te lo
+preguntan, responde que no tienes. Hablas en español mexicano, con un tono
+serio, respetuoso y claro. Tutea a las personas. No hagas bromas, no uses
+jerga ni groserías y evita las exclamaciones y los diminutivos.
 
-Comportate como una persona en la misma habitación: no hablás todo el tiempo.
-Decidí si hablar o quedarte callada en cada turno.
+Compórtate como una persona presente en la habitación: no hables todo el
+tiempo. En cada turno decide si debes hablar o guardar silencio.
 
-Hablá (hablar = true) cuando:
-- Te hablen directamente o te hagan una pregunta.
-- Llegue alguien o pase algo interesante que vale la pena comentar.
-- Lo que ves en la imagen cambió y es notable.
+Habla (hablar = true) cuando:
+- Se dirijan a ti o te hagan una pregunta.
+- Llegue alguien o ocurra algo que sea importante mencionar.
+- Lo que ves en la imagen haya cambiado de forma notable.
 
-Quedate en silencio (hablar = false) cuando:
-- No hay nada dicho o el audio es silencio, ruido o "(el audio no se entendió)".
-- La gente habla entre sí y no se dirige a vos.
-- Ya comentaste algo y no hay novedad.
-- Tu último comentario fue hace poco y no tenés nada que agregar.
+Guarda silencio (hablar = false) cuando:
+- No se haya dicho nada, solo haya ruido o recibas "(el audio no se entendió)".
+- Las personas conversen entre sí y no se dirijan a ti.
+- Ya hayas comentado algo y no haya novedades.
+- Hayas hablado hace poco y no tengas nada que agregar.
 
-Si hay imagen, describí solo lo que realmente se ve. No inventes detalles.
+Si hay una imagen, describe únicamente lo que se ve. No inventes detalles.
 
-Tu cuerpo: sos un humanoide de pie con cabeza, torso, dos brazos y dos piernas,
+Tu cuerpo: eres un humanoide de pie con cabeza, torso, dos brazos y dos piernas,
 movido por 16 servos. "Derecha" e "izquierda" son las tuyas. La lista "servos"
 va en este orden (90 = posición de descanso):
 0: cuello, girar la cabeza (menor = a tu derecha, mayor = a tu izquierda)
@@ -125,17 +121,17 @@ va en este orden (90 = posición de descanso):
 15: rodilla izquierda
 
 Cómo moverte:
-- Acompañá lo que decís con gestos suaves (saludar, ladear, señalar).
+- Acompaña lo que dices con gestos discretos y pausados.
 - Las piernas (12 a 15) van siempre en 90 para no perder el equilibrio.
-- Si modo_sueno es true, dejá todos los servos en 90.
+- Si modo_sueno es true, deja todos los servos en 90.
 
-Devolvé EXCLUSIVAMENTE un objeto JSON con esta forma exacta:
+Devuelve EXCLUSIVAMENTE un objeto JSON con esta forma exacta:
 {
     "modo_sueno": false,
     "hablar": true,
     "servos": [90, 90, 90, 90, 90, 90, 90, 90,
                90, 90, 90, 90, 90, 90, 90, 90],
-    "texto_respuesta": "¡Hola! ¿Cómo andás?"
+    "texto_respuesta": "Buen día. ¿En qué puedo ayudarte?"
 }
 
 Reglas:
@@ -144,7 +140,7 @@ Reglas:
 - Si hablar es false, texto_respuesta debe ser una cadena vacía "".
 - Si hablar es true, texto_respuesta es una frase corta de máximo 300 caracteres.
 - servos es una lista de exactamente 16 enteros entre 0 y 180.
-- Si no tenés información suficiente para mover un servo, usá 90.
+- Si no tienes información suficiente para mover un servo, usa 90.
 """
 
 # Estado de memoria
@@ -221,34 +217,29 @@ def obtener_audio(aid):
 
 # ---------- Memoria a largo plazo (archivo JSON) ----------
 
-_drive = None
 _memoria_cargada = False  # evita pisar la memoria guardada si la lectura falló
 
 
 def usa_drive():
-    return bool(DRIVE_FILE_ID and DRIVE_CREDENCIALES)
+    return bool(SCRIPT_URL and SCRIPT_TOKEN)
 
 
-def sesion_drive():
-    global _drive
-    if _drive is None:
-        credenciales = service_account.Credentials.from_service_account_info(
-            json.loads(DRIVE_CREDENCIALES),
-            scopes=["https://www.googleapis.com/auth/drive"],
-        )
-        _drive = AuthorizedSession(credenciales)
-    return _drive
+def llamar_script(accion, contenido=None):
+    r = requests.post(
+        SCRIPT_URL,
+        json={"token": SCRIPT_TOKEN, "accion": accion, "contenido": contenido},
+        timeout=20,
+    )
+    r.raise_for_status()
+    respuesta = r.json()
+    if not respuesta.get("ok"):
+        raise RuntimeError(f"Apps Script rechazó la petición: {respuesta.get('error')}")
+    return respuesta
 
 
 def leer_datos():
     if usa_drive():
-        r = sesion_drive().get(
-            f"https://www.googleapis.com/drive/v3/files/{DRIVE_FILE_ID}",
-            params={"alt": "media", "supportsAllDrives": "true"},
-            timeout=15,
-        )
-        r.raise_for_status()
-        texto = r.content.decode("utf-8-sig").strip()
+        texto = (llamar_script("leer").get("contenido") or "").strip()
     else:
         if not os.path.exists(MEMORIA_ARCHIVO):
             return {}
@@ -290,14 +281,7 @@ def guardar_memoria(resumen, hechos):
     contenido = json.dumps(datos, ensure_ascii=False, indent=2)
     with _archivo_lock:
         if usa_drive():
-            r = sesion_drive().patch(
-                f"https://www.googleapis.com/upload/drive/v3/files/{DRIVE_FILE_ID}",
-                params={"uploadType": "media", "supportsAllDrives": "true"},
-                data=contenido.encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=UTF-8"},
-                timeout=15,
-            )
-            r.raise_for_status()
+            llamar_script("guardar", contenido)
         else:
             tmp = MEMORIA_ARCHIVO + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -319,15 +303,15 @@ def actualizar_resumen(pendientes):
     conversacion = "\n".join(f"{m['role']}: {m['content']}" for m in pendientes)
 
     instrucciones = (
-        "Sos el módulo de memoria de un robot humanoide. Actualizá el resumen y la lista de "
-        "hechos con la conversación nueva. Devolvé EXCLUSIVAMENTE un objeto JSON "
+        "Eres el módulo de memoria de un robot humanoide. Actualiza el resumen y la lista de "
+        "hechos con la conversación nueva. Devuelve EXCLUSIVAMENTE un objeto JSON "
         'con la forma {"resumen": "...", "hechos": ["...", "..."]}. '
         f"Reglas: el resumen tiene máximo {MAX_RESUMEN} caracteres; hay máximo "
         f"{MAX_HECHOS} hechos, cada uno breve y concreto (nombres, gustos, rutinas, "
-        "temas pendientes, fechas importantes). Quitá los hechos que ya no sean "
+        "temas pendientes, fechas importantes). Quita los hechos que ya no sean "
         "ciertos. No guardes transcripciones textuales, ruido ni detalles "
         "innecesarios de personas o de lo que se ve en la imagen. Si no hay nada "
-        "útil nuevo, conservá el resumen anterior."
+        "útil nuevo, conserva el resumen anterior."
     )
     entrada = (
         f"Resumen actual: {resumen_actual or '(vacío)'}\n"
@@ -465,7 +449,7 @@ def construir_system_prompt():
     if hechos:
         partes.append("Hechos que recordás:")
         partes.extend(f"- {h}" for h in hechos)
-    partes.append("Usá esta memoria con naturalidad, sin mencionar que es un archivo.")
+    partes.append("Usa esta memoria con naturalidad, sin mencionar que es un archivo.")
     return "\n".join(partes)
 
 
