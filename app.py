@@ -53,7 +53,7 @@ MAX_TEXTO_RESPUESTA = 300
 MAX_IMAGEN_B64 = 1_400_000
 MAX_AUDIO_B64 = 1_000_000  # ~23 s de PCM 16 kHz
 
-# Memoria reciente (en RAM) y memoria a largo plazo (archivo JSON)
+# Memoria reciente (en RAM) y memoria a largo plazo
 TURNOS_RECIENTES = 4              # intercambios que se envían completos al modelo
 MENSAJES_PARA_RESUMEN = 10        # cada 10 mensajes nuevos se actualiza el resumen
 MAX_RESUMEN = 800                 # caracteres del resumen
@@ -69,7 +69,8 @@ AUDIO_TTL = 120
 AUDIO_MAX_ENTRADAS = 3
 
 SERVOS_NEUTRALES = [90] * 16
-# (mínimo, máximo) de cada servo. Valores prudentes: ajustalos a tu robot.
+# (mínimo, máximo) de cada servo. Valores prudentes: ajústalos a tu robot.
+# Deben coincidir con LIMITES_FW en el .ino.
 LIMITES_SERVOS = [
     (45, 135), (70, 110),                                    # 0-1: cuello y torso
     (30, 150), (60, 150), (45, 135), (45, 135), (60, 120),   # 2-6: brazo derecho
@@ -99,6 +100,12 @@ Guarda silencio (hablar = false) cuando:
 - Hayas hablado hace poco y no tengas nada que agregar.
 
 Si hay una imagen, describe únicamente lo que se ve. No inventes detalles.
+
+Modo sueño (modo_sueno = true) solo cuando:
+- Te pidan explícitamente que descanses, que te duermas o que apagues.
+- Pasen varios minutos sin actividad ni voces y ya hayas hablado antes.
+Sal del modo sueño (modo_sueno = false) cuando alguien te hable o llegue una persona.
+En modo sueño, hablar debe ser false salvo que te llamen.
 
 Tu cuerpo: eres un humanoide de pie con cabeza, torso, dos brazos y dos piernas,
 movido por 16 servos. "Derecha" e "izquierda" son las tuyas. La lista "servos"
@@ -148,8 +155,9 @@ _turnos = deque(maxlen=TURNOS_RECIENTES * 2)  # mensajes recientes, en RAM
 _pendientes = []                               # mensajes aún no resumidos
 _resumen = ""                                  # memoria a largo plazo
 _hechos = []                                   # datos concretos recordados
-_memoria_lock = threading.Lock()
-_archivo_lock = threading.Lock()
+_memoria_lock = threading.Lock()               # protege el estado en RAM
+_archivo_lock = threading.Lock()               # protege la lectura y escritura de la memoria
+_resumen_lock = threading.Lock()               # evita que dos resúmenes se pisen
 
 _audios = {}  # id -> (momento de creación, bytes PCM)
 _audios_lock = threading.Lock()
@@ -215,7 +223,7 @@ def obtener_audio(aid):
         return entrada[1] if entrada else None
 
 
-# ---------- Memoria a largo plazo (archivo JSON) ----------
+# ---------- Memoria a largo plazo (Google Drive o archivo local) ----------
 
 _memoria_cargada = False  # evita pisar la memoria guardada si la lectura falló
 
@@ -293,82 +301,88 @@ def actualizar_resumen(pendientes):
     """Corre en un hilo aparte para no retrasar la respuesta al ESP32."""
     global _resumen, _hechos
 
-    if not _memoria_cargada and not cargar_memoria():
-        return  # no se sobrescribe una memoria que no se pudo leer
+    with _resumen_lock:
+        if not _memoria_cargada and not cargar_memoria():
+            # No se sobrescribe una memoria que no se pudo leer.
+            # Los mensajes vuelven a la cola para intentarlo en el siguiente resumen.
+            with _memoria_lock:
+                _pendientes[:0] = pendientes
+            return
 
-    with _memoria_lock:
-        resumen_actual = _resumen
-        hechos_actuales = list(_hechos)
+        with _memoria_lock:
+            resumen_actual = _resumen
+            hechos_actuales = list(_hechos)
 
-    conversacion = "\n".join(f"{m['role']}: {m['content']}" for m in pendientes)
+        conversacion = "\n".join(f"{m['role']}: {m['content']}" for m in pendientes)
 
-    instrucciones = (
-        "Eres el módulo de memoria de un robot humanoide. Actualiza el resumen y la lista de "
-        "hechos con la conversación nueva. Devuelve EXCLUSIVAMENTE un objeto JSON "
-        'con la forma {"resumen": "...", "hechos": ["...", "..."]}. '
-        f"Reglas: el resumen tiene máximo {MAX_RESUMEN} caracteres; hay máximo "
-        f"{MAX_HECHOS} hechos, cada uno breve y concreto (nombres, gustos, rutinas, "
-        "temas pendientes, fechas importantes). Quita los hechos que ya no sean "
-        "ciertos. No guardes transcripciones textuales, ruido ni detalles "
-        "innecesarios de personas o de lo que se ve en la imagen. Si no hay nada "
-        "útil nuevo, conserva el resumen anterior."
-    )
-    entrada = (
-        f"Resumen actual: {resumen_actual or '(vacío)'}\n"
-        f"Hechos actuales: {json.dumps(hechos_actuales, ensure_ascii=False)}\n"
-        f"Conversación nueva:\n{conversacion}"
-    )
-
-    try:
-        respuesta = client.chat.completions.create(
-            model=MODELO_CHAT,
-            messages=[
-                {"role": "system", "content": instrucciones},
-                {"role": "user", "content": entrada},
-            ],
-            response_format={"type": "json_object"},
-            max_completion_tokens=500,
-            temperature=0.2,
+        instrucciones = (
+            "Eres el módulo de memoria de un robot humanoide. Actualiza el resumen y la lista de "
+            "hechos con la conversación nueva. Devuelve EXCLUSIVAMENTE un objeto JSON "
+            'con la forma {"resumen": "...", "hechos": ["...", "..."]}. '
+            f"Reglas: el resumen tiene máximo {MAX_RESUMEN} caracteres; hay máximo "
+            f"{MAX_HECHOS} hechos, cada uno breve y concreto (nombres, gustos, rutinas, "
+            "temas pendientes, fechas importantes). Quita los hechos que ya no sean "
+            "ciertos. No guardes transcripciones textuales, ruido ni detalles "
+            "innecesarios de personas o de lo que se ve en la imagen. Si no hay nada "
+            "útil nuevo, conserva el resumen anterior."
         )
-        datos = json.loads(respuesta.choices[0].message.content or "{}")
-    except Exception:
-        app.logger.exception("Falló la actualización del resumen")
-        return
+        entrada = (
+            f"Resumen actual: {resumen_actual or '(vacío)'}\n"
+            f"Hechos actuales: {json.dumps(hechos_actuales, ensure_ascii=False)}\n"
+            f"Conversación nueva:\n{conversacion}"
+        )
 
-    resumen = datos.get("resumen")
-    hechos = datos.get("hechos")
-    if not isinstance(resumen, str):
-        resumen = resumen_actual
-    if not isinstance(hechos, list):
-        hechos = hechos_actuales
-    resumen = resumen.strip()[:MAX_RESUMEN]
-    hechos = [h.strip()[:200] for h in hechos if isinstance(h, str) and h.strip()][:MAX_HECHOS]
+        try:
+            respuesta = client.chat.completions.create(
+                model=MODELO_CHAT,
+                messages=[
+                    {"role": "system", "content": instrucciones},
+                    {"role": "user", "content": entrada},
+                ],
+                response_format={"type": "json_object"},
+                max_completion_tokens=500,
+                temperature=0.2,
+            )
+            datos = json.loads(respuesta.choices[0].message.content or "{}")
+        except Exception:
+            app.logger.exception("Falló la actualización del resumen")
+            return
 
-    with _memoria_lock:
-        _resumen = resumen
-        _hechos = hechos
+        resumen = datos.get("resumen")
+        hechos = datos.get("hechos")
+        if not isinstance(resumen, str):
+            resumen = resumen_actual
+        if not isinstance(hechos, list):
+            hechos = hechos_actuales
+        resumen = resumen.strip()[:MAX_RESUMEN]
+        hechos = [h.strip()[:200] for h in hechos if isinstance(h, str) and h.strip()][:MAX_HECHOS]
 
-    try:
-        guardar_memoria(resumen, hechos)
-    except Exception:
-        app.logger.exception("No se pudo guardar la memoria")
+        with _memoria_lock:
+            _resumen = resumen
+            _hechos = hechos
+
+        try:
+            guardar_memoria(resumen, hechos)
+        except Exception:
+            app.logger.exception("No se pudo guardar la memoria")
 
 
 def borrar_memoria():
     global _resumen, _hechos, _memoria_cargada
-    with _memoria_lock:
-        _resumen = ""
-        _hechos = []
-        _turnos.clear()
-        _pendientes.clear()
-        _memoria_cargada = True
-    guardar_memoria("", [])
+    with _resumen_lock:
+        with _memoria_lock:
+            _resumen = ""
+            _hechos = []
+            _turnos.clear()
+            _pendientes.clear()
+            _memoria_cargada = True
+        guardar_memoria("", [])
 
 
 # ---------- Normalización de la respuesta del modelo ----------
 
 def normalizar_servos(valor):
-    """Devuelve 16 enteros entre 0 y 180, o None si la lista no es utilizable."""
+    """Devuelve 16 enteros dentro de LIMITES_SERVOS, o None si la lista no es utilizable."""
     if not isinstance(valor, list) or len(valor) != 16:
         return None
     salida = []
@@ -443,11 +457,11 @@ def construir_system_prompt():
     if not resumen and not hechos:
         return SYSTEM_PROMPT_BASE
 
-    partes = [SYSTEM_PROMPT_BASE, "\nLo que recordás de conversaciones anteriores:"]
+    partes = [SYSTEM_PROMPT_BASE, "\nLo que recuerdas de conversaciones anteriores:"]
     if resumen:
         partes.append(resumen)
     if hechos:
-        partes.append("Hechos que recordás:")
+        partes.append("Hechos que recuerdas:")
         partes.extend(f"- {h}" for h in hechos)
     partes.append("Usa esta memoria con naturalidad, sin mencionar que es un archivo.")
     return "\n".join(partes)
