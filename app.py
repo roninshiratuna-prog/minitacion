@@ -12,6 +12,8 @@ import wave
 from collections import deque
 
 from flask import Flask, request, jsonify, Response
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2 import service_account
 from openai import OpenAI
 
 app = Flask(__name__)
@@ -60,17 +62,29 @@ TURNOS_RECIENTES = 4              # intercambios que se envían completos al mod
 MENSAJES_PARA_RESUMEN = 10        # cada 10 mensajes nuevos se actualiza el resumen
 MAX_RESUMEN = 800                 # caracteres del resumen
 MAX_HECHOS = 25                   # cantidad máxima de hechos guardados
-MEMORIA_ARCHIVO = os.environ.get("MEMORIA_ARCHIVO", "memoria_minita.json")
+MEMORIA_ARCHIVO = os.environ.get("MEMORIA_ARCHIVO", "memoria_robot.json")
+
+# Memoria en Google Drive. Si faltan estas variables, se usa el archivo local.
+DRIVE_FILE_ID = os.environ.get("GOOGLE_DRIVE_FILE_ID")            # ID del archivo .json en Drive
+DRIVE_CREDENCIALES = os.environ.get("GOOGLE_CREDENTIALS_JSON")    # JSON completo de la cuenta de servicio
 
 # Cache de audios TTS en memoria (plan gratuito de Render)
 AUDIO_TTL = 120
 AUDIO_MAX_ENTRADAS = 3
 
 SERVOS_NEUTRALES = [90] * 16
-TEXTO_FALLBACK = "Uh, se me trabó la cabezaa un segundo. ¿Me lo repetís?"
+# (mínimo, máximo) de cada servo. Valores prudentes: ajustalos a tu robot.
+LIMITES_SERVOS = [
+    (45, 135), (70, 110),                                    # 0-1: cuello y torso
+    (30, 150), (60, 150), (45, 135), (45, 135), (60, 120),   # 2-6: brazo derecho
+    (30, 150), (30, 120), (45, 135), (45, 135), (60, 120),   # 7-11: brazo izquierdo
+    (90, 90), (90, 90), (90, 90), (90, 90),                  # 12-15: piernas (fijas)
+]
+TEXTO_FALLBACK = "Uh, se me trabó la cabecita un segundo. ¿Me lo repetís?"
 
 SYSTEM_PROMPT_BASE = """
-Sos una robot simpática, curiosa y muy platicadora. Hablás en español
+Sos un robot humanoide simpático, curioso y muy platicador. No tenés nombre:
+no te inventes uno; si te lo preguntan, decí que todavía no tenés. Hablás en español
 rioplatense: usás voseo (vos tenés, decís, sabés) y expresiones naturales como
 "che", "dale" o "mirá", sin exagerar ni sonar a caricatura.
 
@@ -82,13 +96,38 @@ Hablá (hablar = true) cuando:
 - Llegue alguien o pase algo interesante que vale la pena comentar.
 - Lo que ves en la imagen cambió y es notable.
 
-Quedate callada (hablar = false) cuando:
+Quedate en silencio (hablar = false) cuando:
 - No hay nada dicho o el audio es silencio, ruido o "(el audio no se entendió)".
-- La gente habla entre sí y no te nombra.
+- La gente habla entre sí y no se dirige a vos.
 - Ya comentaste algo y no hay novedad.
 - Tu último comentario fue hace poco y no tenés nada que agregar.
 
 Si hay imagen, describí solo lo que realmente se ve. No inventes detalles.
+
+Tu cuerpo: sos un humanoide de pie con cabeza, torso, dos brazos y dos piernas,
+movido por 16 servos. "Derecha" e "izquierda" son las tuyas. La lista "servos"
+va en este orden (90 = posición de descanso):
+0: cuello, girar la cabeza (menor = a tu derecha, mayor = a tu izquierda)
+1: torso, inclinación lateral
+2: hombro derecho, adelante/atrás (mayor = adelante)
+3: hombro derecho, abrir el brazo (mayor = sube hacia el costado)
+4: codo derecho (mayor = flexiona)
+5: muñeca derecha, girar
+6: muñeca derecha, subir/bajar
+7: hombro izquierdo, adelante/atrás (menor = adelante)
+8: hombro izquierdo, abrir el brazo (menor = sube hacia el costado)
+9: codo izquierdo (menor = flexiona)
+10: muñeca izquierda, girar
+11: muñeca izquierda, subir/bajar
+12: cadera derecha
+13: rodilla derecha
+14: cadera izquierda
+15: rodilla izquierda
+
+Cómo moverte:
+- Acompañá lo que decís con gestos suaves (saludar, ladear, señalar).
+- Las piernas (12 a 15) van siempre en 90 para no perder el equilibrio.
+- Si modo_sueno es true, dejá todos los servos en 90.
 
 Devolvé EXCLUSIVAMENTE un objeto JSON con esta forma exacta:
 {
@@ -182,16 +221,53 @@ def obtener_audio(aid):
 
 # ---------- Memoria a largo plazo (archivo JSON) ----------
 
-def cargar_memoria():
-    global _resumen, _hechos
-    if not os.path.exists(MEMORIA_ARCHIVO):
-        return
-    try:
+_drive = None
+_memoria_cargada = False  # evita pisar la memoria guardada si la lectura falló
+
+
+def usa_drive():
+    return bool(DRIVE_FILE_ID and DRIVE_CREDENCIALES)
+
+
+def sesion_drive():
+    global _drive
+    if _drive is None:
+        credenciales = service_account.Credentials.from_service_account_info(
+            json.loads(DRIVE_CREDENCIALES),
+            scopes=["https://www.googleapis.com/auth/drive"],
+        )
+        _drive = AuthorizedSession(credenciales)
+    return _drive
+
+
+def leer_datos():
+    if usa_drive():
+        r = sesion_drive().get(
+            f"https://www.googleapis.com/drive/v3/files/{DRIVE_FILE_ID}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+            timeout=15,
+        )
+        r.raise_for_status()
+        texto = r.content.decode("utf-8-sig").strip()
+    else:
+        if not os.path.exists(MEMORIA_ARCHIVO):
+            return {}
         with open(MEMORIA_ARCHIVO, "r", encoding="utf-8") as f:
-            datos = json.load(f)
-    except (OSError, ValueError):
-        app.logger.exception("No se pudo leer el archivo de memoria; se empieza vacía")
-        return
+            texto = f.read().strip()
+    datos = json.loads(texto) if texto else {}
+    if not isinstance(datos, dict):
+        raise ValueError("La memoria no es un objeto JSON")
+    return datos
+
+
+def cargar_memoria():
+    global _resumen, _hechos, _memoria_cargada
+    try:
+        with _archivo_lock:
+            datos = leer_datos()
+    except Exception:
+        app.logger.exception("No se pudo leer la memoria")
+        return False
 
     resumen = datos.get("resumen")
     hechos = datos.get("hechos")
@@ -200,25 +276,41 @@ def cargar_memoria():
             _resumen = resumen[:MAX_RESUMEN]
         if isinstance(hechos, list):
             _hechos = [h[:200] for h in hechos if isinstance(h, str)][:MAX_HECHOS]
+        _memoria_cargada = True
     app.logger.info("Memoria cargada: %d hechos", len(_hechos))
+    return True
 
 
 def guardar_memoria(resumen, hechos):
+    datos = {
+        "resumen": resumen,
+        "hechos": hechos,
+        "actualizado": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    contenido = json.dumps(datos, ensure_ascii=False, indent=2)
     with _archivo_lock:
-        tmp = MEMORIA_ARCHIVO + ".tmp"
-        datos = {
-            "resumen": resumen,
-            "hechos": hechos,
-            "actualizado": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(datos, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, MEMORIA_ARCHIVO)  # reemplazo atómico
+        if usa_drive():
+            r = sesion_drive().patch(
+                f"https://www.googleapis.com/upload/drive/v3/files/{DRIVE_FILE_ID}",
+                params={"uploadType": "media", "supportsAllDrives": "true"},
+                data=contenido.encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=UTF-8"},
+                timeout=15,
+            )
+            r.raise_for_status()
+        else:
+            tmp = MEMORIA_ARCHIVO + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(contenido)
+            os.replace(tmp, MEMORIA_ARCHIVO)  # reemplazo atómico
 
 
 def actualizar_resumen(pendientes):
     """Corre en un hilo aparte para no retrasar la respuesta al ESP32."""
     global _resumen, _hechos
+
+    if not _memoria_cargada and not cargar_memoria():
+        return  # no se sobrescribe una memoria que no se pudo leer
 
     with _memoria_lock:
         resumen_actual = _resumen
@@ -227,7 +319,7 @@ def actualizar_resumen(pendientes):
     conversacion = "\n".join(f"{m['role']}: {m['content']}" for m in pendientes)
 
     instrucciones = (
-        "Sos el módulo de memoria de Minita. Actualizá el resumen y la lista de "
+        "Sos el módulo de memoria de un robot humanoide. Actualizá el resumen y la lista de "
         "hechos con la conversación nueva. Devolvé EXCLUSIVAMENTE un objeto JSON "
         'con la forma {"resumen": "...", "hechos": ["...", "..."]}. '
         f"Reglas: el resumen tiene máximo {MAX_RESUMEN} caracteres; hay máximo "
@@ -274,20 +366,19 @@ def actualizar_resumen(pendientes):
 
     try:
         guardar_memoria(resumen, hechos)
-    except OSError:
-        app.logger.exception("No se pudo escribir el archivo de memoria")
+    except Exception:
+        app.logger.exception("No se pudo guardar la memoria")
 
 
 def borrar_memoria():
-    global _resumen, _hechos
+    global _resumen, _hechos, _memoria_cargada
     with _memoria_lock:
         _resumen = ""
         _hechos = []
         _turnos.clear()
         _pendientes.clear()
-    with _archivo_lock:
-        if os.path.exists(MEMORIA_ARCHIVO):
-            os.remove(MEMORIA_ARCHIVO)
+        _memoria_cargada = True
+    guardar_memoria("", [])
 
 
 # ---------- Normalización de la respuesta del modelo ----------
@@ -304,7 +395,8 @@ def normalizar_servos(valor):
             v = int(v)
         if not isinstance(v, int):
             return None
-        salida.append(max(0, min(180, v)))
+        minimo, maximo = LIMITES_SERVOS[len(salida)]
+        salida.append(max(minimo, min(maximo, v)))
     return salida
 
 
@@ -338,6 +430,9 @@ def normalizar_resultado(crudo):
     if servos is None:
         servos = list(SERVOS_NEUTRALES)
         degradado = True
+
+    if modo:
+        servos = list(SERVOS_NEUTRALES)
 
     texto = crudo.get("texto_respuesta")
     if not isinstance(texto, str):
@@ -553,7 +648,11 @@ def ver_memoria():
 def olvidar():
     if not autorizado(request.headers.get("Authorization", "")):
         return jsonify({"error": "No autorizado"}), 401
-    borrar_memoria()
+    try:
+        borrar_memoria()
+    except Exception:
+        app.logger.exception("No se pudo borrar la memoria guardada")
+        return jsonify({"error": "No se pudo borrar la memoria guardada"}), 502
     return jsonify({"status": "ok", "mensaje": "Memoria borrada"}), 200
 
 
